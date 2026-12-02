@@ -2,29 +2,54 @@
 
 Grants: authorization code with mandatory PKCE (S256), refresh tokens with
 rotation, and client credentials for machine clients such as the SCIM
-provisioner. Also token revocation (RFC 7009), server metadata (RFC 8414)
-and the JWKS used to verify access tokens.
+provisioner and the device management system. Also token revocation
+(RFC 7009), server metadata (RFC 8414) and the JWKS used to verify access
+tokens.
+
+A token request may carry a DPoP proof (RFC 9449, see dpop.py), which binds
+the tokens to the device's key. While DEVICE_COMPLIANCE_REQUIRED is on, a
+user's tokens only go to a device that is enrolled for them and compliant
+(see devices.py).
 """
 
 from __future__ import annotations
 
 from authlib.integrations.flask_oauth2 import AuthorizationServer
+from authlib.oauth2 import OAuth2Error
 from authlib.oauth2.rfc6749 import grants
 from authlib.oauth2.rfc6749.errors import InvalidRequestError, InvalidScopeError
 from authlib.oauth2.rfc6749.util import scope_to_list
 from authlib.oauth2.rfc7009 import RevocationEndpoint
 from authlib.oauth2.rfc7636 import CodeChallenge
-from flask import Blueprint, current_app, jsonify
+from flask import Blueprint, current_app, g, jsonify, request
 
-from . import audit
+from . import audit, devices, dpop
 from .models import AuthContext, AuthorizationCode, OAuth2Client, Token, User, db, now
 from .sessions import current_auth_context
 from .tokens import generate_token, jwks, token_hash
 
-SCOPES = ["profile:read", "payments:write", "scim:provision"]
+SCOPES = ["profile:read", "payments:write", "scim:provision", "devices:manage"]
 CLIENT_AUTH_METHODS = ["client_secret_basic", "client_secret_post", "none"]
 
 bp = Blueprint("oauth", __name__)
+
+
+class InvalidDPoPProofError(OAuth2Error):
+    error = "invalid_dpop_proof"  # RFC 9449 section 5
+
+
+class DeviceNotCompliantError(OAuth2Error):
+    """The device policy refused the token. RFC 8628 also uses access_denied
+    at the token endpoint for a refused request."""
+
+    error = "access_denied"
+
+    def __init__(self, problems: list[str]):
+        super().__init__(description=devices.describe(problems))
+        self.problems = problems
+
+    def get_body(self):
+        return [*super().get_body(), ("device_problems", self.problems)]
 
 
 def authorization_server() -> AuthorizationServer:
@@ -50,6 +75,7 @@ def save_token(token: dict, request) -> None:
     user = request.user
     ctx = user.auth_context if user else None
     client_id = request.client.get_client_id()
+    jkt = g.get("dpop_jkt")
     db.session.add(Token(
         client_id=client_id,
         user_id=user.id if user else None,
@@ -62,10 +88,14 @@ def save_token(token: dict, request) -> None:
         acr=ctx.acr if ctx else None,
         amr=" ".join(ctx.amr) if ctx else None,
         auth_time=ctx.auth_time if ctx else None,
+        dpop_jkt=jkt,
     ))
     details = {"grant_type": request.payload.grant_type, "scope": token.get("scope", "")}
     if ctx:
         details["acr"] = ctx.acr
+    device = devices.find(jkt) if jkt else None
+    if device:
+        details["device"] = devices.label(device)
     audit.record("token.issued", actor=f"client:{client_id}", user_id=user.id if user else None,
                  **details)
     db.session.commit()
@@ -83,7 +113,33 @@ class StrictPKCE(CodeChallenge):
         super().validate_code_challenge(grant, redirect_uri)
 
 
-class AuthorizationCodeGrant(grants.AuthorizationCodeGrant):
+class DeviceCheck:
+    """For grants that issue a user's tokens. The request's DPoP proof says
+    which device is asking; while DEVICE_COMPLIANCE_REQUIRED is on, only a
+    compliant device enrolled for that user gets tokens."""
+
+    def check_device(self, user: User, bound_jkt: str | None = None) -> None:
+        jkt = g.get("dpop_jkt")
+        if bound_jkt and jkt != bound_jkt:
+            raise InvalidDPoPProofError(
+                "This refresh token is bound to another device key. Sign the proof with that key.")
+        if not current_app.config["DEVICE_COMPLIANCE_REQUIRED"]:
+            return
+        if jkt is None:
+            raise InvalidDPoPProofError("Tokens are only issued to enrolled devices. "
+                                        "Send a DPoP proof signed with the device key.")
+        device, problems = devices.check(user, jkt)
+        if problems:
+            details = {"grant_type": self.request.payload.grant_type, "problems": problems}
+            if device:
+                details["device"] = devices.label(device)
+            audit.record("token.refused", actor=f"client:{self.request.client.get_client_id()}",
+                         user_id=user.id, **details)
+            db.session.commit()
+            raise DeviceNotCompliantError(problems)
+
+
+class AuthorizationCodeGrant(DeviceCheck, grants.AuthorizationCodeGrant):
     TOKEN_ENDPOINT_AUTH_METHODS = CLIENT_AUTH_METHODS
 
     def save_authorization_code(self, code, request):
@@ -120,11 +176,12 @@ class AuthorizationCodeGrant(grants.AuthorizationCodeGrant):
         user = db.session.get(User, authorization_code.user_id)
         if user is None or not user.active:  # disabled since the code was issued
             return None
+        self.check_device(user)
         user.auth_context = AuthContext.from_record(authorization_code)
         return user
 
 
-class RefreshTokenGrant(grants.RefreshTokenGrant):
+class RefreshTokenGrant(DeviceCheck, grants.RefreshTokenGrant):
     TOKEN_ENDPOINT_AUTH_METHODS = CLIENT_AUTH_METHODS
     INCLUDE_NEW_REFRESH_TOKEN = True  # rotate: each refresh token works once
 
@@ -138,6 +195,8 @@ class RefreshTokenGrant(grants.RefreshTokenGrant):
         user = db.session.get(User, refresh_token.user_id) if refresh_token.user_id else None
         if user is None or not user.active:
             return None
+        # A bound refresh token only works with its device key (RFC 9449 section 5).
+        self.check_device(user, bound_jkt=refresh_token.dpop_jkt)
         # Refreshing isn't signing in again: keep the original strength and time.
         user.auth_context = AuthContext.from_record(refresh_token)
         return user
@@ -184,7 +243,15 @@ class Revocation(RevocationEndpoint):
 
 @bp.post("/oauth/token")
 def issue_token():
-    return authorization_server().create_token_response()
+    server = authorization_server()
+    try:
+        proof = dpop.request_proof()
+        g.dpop_jkt = None
+        if proof is not None:  # an empty header is a malformed proof, not a missing one
+            g.dpop_jkt = dpop.verify(proof, method="POST", url=request.base_url)
+    except dpop.InvalidDPoPProof as exc:
+        return server.handle_error_response(None, InvalidDPoPProofError(str(exc)))
+    return server.create_token_response()
 
 
 @bp.post("/oauth/revoke")
@@ -207,6 +274,7 @@ def metadata():
         "token_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
         "revocation_endpoint_auth_methods_supported": CLIENT_AUTH_METHODS,
         "code_challenge_methods_supported": ["S256"],
+        "dpop_signing_alg_values_supported": dpop.ALGORITHMS,
         "acr_values_supported": ["pwd", "mfa"],
     })
 

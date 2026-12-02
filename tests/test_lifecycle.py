@@ -197,11 +197,13 @@ def test_seed_demo_command_creates_working_clients(app, flow):
     runner = app.test_cli_runner()
     result = runner.invoke(args=["seed-demo", "--password", "pw-123456"])
     assert result.exit_code == 0 and "alice / pw-123456" in result.output
-    secret = next(line.split()[2] for line in result.output.splitlines()
-                  if line.startswith("SCIM secret:"))
-    response = flow.api_client.post("/oauth/token", auth=("hr-provisioning", secret),
-                                    data={"grant_type": "client_credentials", "scope": "scim:provision"})
-    assert response.status_code == 200
+    issued = {line.split(":")[0]: line.split()[2] for line in result.output.splitlines()
+              if " secret:" in line}
+    for client_id, label, scope in (("hr-provisioning", "SCIM secret", "scim:provision"),
+                                    ("device-management", "MDM secret", "devices:manage")):
+        response = flow.api_client.post("/oauth/token", auth=(client_id, issued[label]),
+                                        data={"grant_type": "client_credentials", "scope": scope})
+        assert response.status_code == 200, client_id
     assert "alice already exists" in runner.invoke(args=["seed-demo"]).output
 
 

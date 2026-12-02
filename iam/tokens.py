@@ -6,7 +6,7 @@ import hashlib
 import secrets
 import time
 
-from flask import current_app
+from flask import current_app, g
 from joserfc import jwt
 from joserfc.errors import JoseError
 from joserfc.jwk import KeySet, RSAKey
@@ -42,7 +42,8 @@ def generate_token(grant_type, client, user=None, scope=None, expires_in=None,
     """Authlib token generator: a signed JWT access token and an opaque refresh token.
 
     User tokens carry the sign-in's acr, amr and auth_time, which the API
-    checks before allowing sensitive actions.
+    checks before allowing sensitive actions. If the token request had a
+    valid DPoP proof, the token is bound to that device key (cnf.jkt).
     """
     issued_at = int(time.time())
     lifetime = expires_in or current_app.config["ACCESS_TOKEN_LIFETIME"]
@@ -62,10 +63,13 @@ def generate_token(grant_type, client, user=None, scope=None, expires_in=None,
         claims.update(sub=user.get_user_id(), acr=ctx.acr, amr=ctx.amr, auth_time=ctx.auth_time)
     else:
         claims["sub"] = client.get_client_id()  # RFC 9068 section 2.2: client credentials
+    jkt = g.get("dpop_jkt")  # set by the token endpoint after checking the DPoP proof
+    if jkt:
+        claims["cnf"] = {"jkt": jkt}  # RFC 9449 section 6
 
     key = signing_key()
     token = {
-        "token_type": "Bearer",
+        "token_type": "DPoP" if jkt else "Bearer",
         "access_token": jwt.encode({"alg": "RS256", "typ": "at+jwt", "kid": key.kid}, claims, key),
         "expires_in": lifetime,
         "scope": scope or "",

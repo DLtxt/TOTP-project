@@ -1,7 +1,7 @@
 [project]
 name = "totp-iam"
 version = "1.0.0"
-description = "OAuth 2.0 authorization server with TOTP step-up MFA and SCIM lifecycle automation"
+description = "OAuth 2.0 authorization server with TOTP step-up MFA, SCIM lifecycle automation and device compliance"
 requires-python = ">=3.10"
 
 [tool.pytest.ini_options]

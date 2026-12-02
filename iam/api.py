@@ -7,7 +7,7 @@ import secrets
 
 from flask import Blueprint, g, jsonify, request
 
-from . import audit
+from . import audit, devices
 from .guard import require_oauth
 from .models import db
 
@@ -26,6 +26,7 @@ def me():
         assurance=claims.get("acr"),
         signed_in_with=claims.get("amr"),
         auth_time=claims.get("auth_time"),
+        device=devices.label(g.device) if g.device else None,
     )
 
 

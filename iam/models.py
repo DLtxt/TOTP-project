@@ -1,4 +1,4 @@
-"""Database models: users, OAuth clients, codes and tokens, and the audit log.
+"""Database models: users, OAuth clients, codes and tokens, devices, and the audit log.
 
 All timestamps are Unix seconds, the same unit JWT claims use.
 """
@@ -162,11 +162,55 @@ class Token(db.Model, OAuth2TokenMixin):
     acr = db.Column(db.String(16))
     amr = db.Column(db.String(64))
     auth_time = db.Column(db.Integer)
+    # Thumbprint of the device key these tokens are bound to (DPoP), if any.
+    dpop_jkt = db.Column(db.String(64), index=True)
 
     def is_refresh_token_active(self) -> bool:
         if not self.refresh_token or self.refresh_token_revoked_at:
             return False
         return now() < self.issued_at + current_app.config["REFRESH_TOKEN_LIFETIME"]
+
+    def revoke(self) -> bool:
+        """Revoke the access and refresh token. True if either still worked."""
+        live = not self.access_token_revoked_at or (
+            bool(self.refresh_token) and not self.refresh_token_revoked_at)
+        stamp = now()
+        self.access_token_revoked_at = self.access_token_revoked_at or stamp
+        self.refresh_token_revoked_at = self.refresh_token_revoked_at or stamp
+        return live
+
+
+class Device(db.Model):
+    """A device enrolled by device management (MDM): identified by the
+    thumbprint of its key, with the state the MDM last reported."""
+
+    __tablename__ = "devices"
+
+    id = db.Column(db.String(36), primary_key=True, default=lambda: str(uuid.uuid4()))
+    user_id = db.Column(db.String(36), db.ForeignKey("users.id"), nullable=False, index=True)
+    jkt = db.Column(db.String(64), unique=True, nullable=False)  # RFC 7638 key thumbprint
+    public_jwk = db.Column(db.Text, nullable=False)
+    name = db.Column(db.String(100))
+    platform = db.Column(db.String(20), nullable=False)
+    os_version = db.Column(db.String(32), nullable=False)
+    disk_encrypted = db.Column(db.Boolean, nullable=False)
+    screen_lock = db.Column(db.Boolean, nullable=False)
+    jailbroken = db.Column(db.Boolean, nullable=False)
+    enrolled_by = db.Column(db.String(255), nullable=False)
+    enrolled_at = db.Column(db.Integer, nullable=False, default=now)
+    last_report_at = db.Column(db.Integer, nullable=False, default=now)
+
+    owner = db.relationship(User)
+
+
+class SeenDPoPProof(db.Model):
+    """DPoP proofs already accepted, kept until they'd be too old to use
+    anyway, so none can be replayed."""
+
+    __tablename__ = "dpop_seen_proofs"
+
+    id = db.Column(db.String(64), primary_key=True)  # SHA-256 of key thumbprint and jti
+    expires_at = db.Column(db.Integer, nullable=False, index=True)
 
 
 class AuditEvent(db.Model):

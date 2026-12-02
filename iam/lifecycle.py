@@ -15,8 +15,8 @@ from __future__ import annotations
 from flask import current_app
 from sqlalchemy import func
 
-from . import audit
-from .models import AuthorizationCode, Token, User, db, now
+from . import audit, devices
+from .models import AuthorizationCode, Device, Token, User, db, now
 from .totp import generate_secret
 
 
@@ -51,20 +51,13 @@ def complete_enrollment(user: User, *, actor: str) -> None:
 
 def disable_account(user: User, *, reason: str, actor: str) -> int:
     """Lock the account and cut off every credential. Returns tokens revoked."""
-    stamp = now()
     user.active = False
     user.disabled_reason = reason
     user.set_totp_secret(None)  # destroyed: re-enabling means enrolling again
     user.mfa_enrolled_at = None
     user.enroll_by = None
     user.session_epoch += 1  # signs out every browser session
-    revoked = 0
-    for token in Token.query.filter_by(user_id=user.id):
-        live = not token.access_token_revoked_at or (
-            token.refresh_token and not token.refresh_token_revoked_at)
-        token.access_token_revoked_at = token.access_token_revoked_at or stamp
-        token.refresh_token_revoked_at = token.refresh_token_revoked_at or stamp
-        revoked += bool(live)
+    revoked = sum(token.revoke() for token in Token.query.filter_by(user_id=user.id))
     AuthorizationCode.query.filter_by(user_id=user.id).delete()
     audit.record("user.disabled", actor=actor, user_id=user.id, reason=reason,
                  tokens_revoked=revoked)
@@ -84,6 +77,8 @@ def reactivate_account(user: User, *, actor: str) -> None:
 def delete_account(user: User, *, actor: str) -> None:
     if user.active:
         disable_account(user, reason="deleted", actor=actor)
+    for device in Device.query.filter_by(user_id=user.id).all():
+        devices.retire_device(device, actor=actor, reason="owner_deleted")
     Token.query.filter_by(user_id=user.id).delete()
     AuthorizationCode.query.filter_by(user_id=user.id).delete()
     audit.record("user.deleted", actor=actor, user_id=user.id, username=user.username)

@@ -1,5 +1,5 @@
-"""TOTP-IAM: an OAuth 2.0 authorization server with TOTP step-up MFA and
-SCIM-driven identity lifecycle automation.
+"""TOTP-IAM: an OAuth 2.0 authorization server with TOTP step-up MFA,
+SCIM-driven identity lifecycle automation and device compliance.
 
 Run it with `flask --app iam run --port 8000` (see README.md).
 """
@@ -34,6 +34,11 @@ def create_app(config: dict | None = None, instance_path: str | None = None) -> 
         MAX_FAILED_ATTEMPTS=5,
         LOCKOUT_SECONDS=15 * 60,
         TOTP_ISSUER="TOTP-IAM",
+        # Device policy (devices.py): users' tokens only go to compliant devices.
+        DEVICE_COMPLIANCE_REQUIRED=_env_flag("IAM_REQUIRE_COMPLIANT_DEVICE", True),
+        DEVICE_REPORT_MAX_AGE=_env_int("IAM_DEVICE_REPORT_MAX_AGE", 7 * DAY),
+        DEVICE_MIN_OS_VERSIONS={"macos": "15.0", "windows": "10.0.26100", "ios": "18.0",
+                                "android": "14"},  # other platforms aren't allowed
         SESSION_COOKIE_HTTPONLY=True,
         SESSION_COOKIE_SAMESITE="Lax",
     )
@@ -43,10 +48,10 @@ def create_app(config: dict | None = None, instance_path: str | None = None) -> 
     _load_secrets(app)
 
     db.init_app(app)
-    from . import api, cli, oauth, scim, security, views
+    from . import api, cli, device_api, oauth, scim, security, views
 
     oauth.init_app(app)
-    for blueprint in (views.bp, oauth.bp, api.bp, scim.bp):
+    for blueprint in (views.bp, oauth.bp, api.bp, scim.bp, device_api.bp):
         app.register_blueprint(blueprint)
     app.jinja_env.globals["csrf_token"] = security.csrf_token
     cli.register(app)
@@ -58,6 +63,13 @@ def create_app(config: dict | None = None, instance_path: str | None = None) -> 
 def _env_int(name: str, default: int) -> int:
     value = os.environ.get(name)
     return int(value) if value else default
+
+
+def _env_flag(name: str, default: bool) -> bool:
+    value = os.environ.get(name)
+    if not value:
+        return default
+    return value.strip().lower() not in ("0", "false", "no", "off")
 
 
 def _load_secrets(app: Flask) -> None:

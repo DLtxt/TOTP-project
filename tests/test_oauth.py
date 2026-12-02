@@ -17,6 +17,7 @@ def test_metadata_advertises_endpoints_and_s256_only(flow):
     assert meta["issuer"] == "http://localhost"
     assert meta["token_endpoint"] == "http://localhost/oauth/token"
     assert meta["code_challenge_methods_supported"] == ["S256"]
+    assert meta["dpop_signing_alg_values_supported"] == ["ES256"]
 
 
 def test_code_flow_issues_a_signed_jwt_with_sign_in_details(flow):
