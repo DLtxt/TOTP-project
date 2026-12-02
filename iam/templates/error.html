@@ -1,0 +1,7 @@
+{% extends "base.html" %}
+{% block title %}Request rejected · TOTP-IAM{% endblock %}
+{% block content %}
+<h1>Request rejected</h1>
+<p class="error"><code>{{ error.error }}</code>{% if error.description %}: {{ error.description }}{% endif %}</p>
+<p class="muted">The app that sent you here made an invalid sign-in request.</p>
+{% endblock %}

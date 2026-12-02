@@ -1,0 +1,16 @@
+{% extends "base.html" %}
+{% block content %}
+<h1>TOTP-IAM</h1>
+{% if user %}
+  <p>Signed in as <strong>{{ user.username }}</strong>
+     ({{ "password + TOTP" if session.acr == "mfa" else "password only" }}).</p>
+  <form method="post" action="{{ url_for('auth.logout') }}">
+    <input type="hidden" name="csrf_token" value="{{ csrf_token() }}">
+    <button class="link" type="submit">Sign out</button>
+  </form>
+{% else %}
+  <p>Not signed in. <a href="{{ url_for('auth.login') }}">Sign in</a></p>
+{% endif %}
+<p class="muted">OAuth server metadata:
+  <a href="{{ url_for('oauth.metadata') }}">/.well-known/oauth-authorization-server</a></p>
+{% endblock %}

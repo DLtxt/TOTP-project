@@ -1,0 +1,8 @@
+Flask~=3.1
+Flask-SQLAlchemy~=3.1
+Authlib~=1.9
+joserfc~=1.8
+cryptography>=44
+qrcode~=8.2
+requests~=2.34
+pytest~=9.2
